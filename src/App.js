@@ -542,6 +542,7 @@ export default function JardinApp() {
   const [searchQ, setSearchQ] = useState("");
   const [autoOpenAdd, setAutoOpenAdd] = useState(false);
   const [showNewGarden, setShowNewGarden] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false); // menú "Más" de la barra inferior (celular)
 
   // Sin esto, soltar una imagen donde no hay campo de foto hace que el navegador la abra y se pierda la pantalla.
   useEffect(() => {
@@ -825,6 +826,10 @@ export default function JardinApp() {
   const gardenPlants = plants.filter(p => p.inGarden);
   const encyclopediaPlants = plants.filter(p => !p.inGarden);
 
+  // En el celular entran pocas secciones: estas van en la barra y el resto dentro de "Más".
+  const MOBILE_NAV = ["inicio", "plantas", "bitacora", "calendario"];
+  const goTo = (id) => { setActiveSection(id); setSelectedPlantId(null); setMoreOpen(false); };
+
   const navItems = [
     { id: "inicio", label: "Inicio", icon: "🏡" },
     { id: "plantas", label: "Plantas", icon: "🌿" },
@@ -879,16 +884,16 @@ export default function JardinApp() {
         @media (min-width: 768px) {
           .app-body { display: flex; flex: 1; }
           .sidebar { display: flex; flex-direction: column; width: 200px; background: #2c2416; min-height: calc(100vh - 56px); position: sticky; top: 56px; align-self: flex-start; flex-shrink: 0; padding: 20px 0; }
-          .bottom-nav { display: none; }
+          .bottom-nav, .more-layer { display: none; }
           .main-content { flex: 1; padding: 24px 28px; overflow-x: hidden; }
         }
         @media (max-width: 767px) {
           .app-body { display: flex; flex: 1; flex-direction: column; }
           .sidebar { display: none; }
           .bottom-nav { display: flex; position: fixed; bottom: 0; left: 0; right: 0; background: #2c2416; border-top: 2px solid #4a7a2a; z-index: 100; padding: 6px 0 10px; }
-          .bottom-nav-item { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; background: none; border: none; cursor: pointer; padding: 4px 2px; font-family: inherit; }
-          .bottom-nav-item .nav-icon { font-size: 20px; }
-          .bottom-nav-item .nav-label { font-size: 9px; letter-spacing: 0.5px; text-transform: uppercase; }
+          .bottom-nav-item { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; background: none; border: none; cursor: pointer; padding: 4px 0; font-family: inherit; }
+          .bottom-nav-item .nav-icon { font-size: 20px; line-height: 24px; }
+          .bottom-nav-item .nav-label { font-size: 9.5px; letter-spacing: 0; text-transform: uppercase; }
           .main-content { flex: 1; padding: 16px 14px 90px; overflow-x: hidden; }
           .card { padding: 14px; }
           .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr !important; }
@@ -959,15 +964,35 @@ export default function JardinApp() {
           </main>
         </div>
 
+        {moreOpen && (
+          <div className="more-layer">
+            <div onClick={() => setMoreOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(44,36,22,0.35)", zIndex: 90 }} />
+            <div className="more-sheet" style={{ position: "fixed", left: 8, right: 8, bottom: 70, zIndex: 101, background: "#2c2416", border: "1px solid #4a7a2a", borderRadius: 14, padding: 6, boxShadow: "0 8px 28px rgba(0,0,0,0.3)" }}>
+              {navItems.filter(item => !MOBILE_NAV.includes(item.id)).map(item => (
+                <button key={item.id} onClick={() => goTo(item.id)}
+                  style={{ display: "flex", alignItems: "center", gap: 14, width: "100%", padding: "13px 14px", background: activeSection === item.id ? "rgba(74,122,42,0.4)" : "transparent", border: "none", borderRadius: 10, color: activeSection === item.id ? "#d4f0a8" : "#e0d4bc", fontSize: 15, fontFamily: "inherit", textAlign: "left", cursor: "pointer" }}>
+                  <span style={{ fontSize: 20 }}>{item.icon}</span>{item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <nav className="bottom-nav">
-          {navItems.map(item => (
+          {MOBILE_NAV.map(id => navItems.find(item => item.id === id)).map(item => (
             <button key={item.id} className="bottom-nav-item"
-              onClick={() => { setActiveSection(item.id); setSelectedPlantId(null); }}
-              style={{ color: activeSection === item.id ? "#8ab860" : "#706050" }}>
+              onClick={() => goTo(item.id)}
+              style={{ color: activeSection === item.id && !moreOpen ? "#8ab860" : "#a08870" }}>
               <span className="nav-icon">{item.icon}</span>
               <span className="nav-label">{item.label}</span>
             </button>
           ))}
+          <button className="bottom-nav-item" aria-expanded={moreOpen}
+            onClick={() => setMoreOpen(open => !open)}
+            style={{ color: moreOpen || !MOBILE_NAV.includes(activeSection) ? "#8ab860" : "#a08870" }}>
+            <span className="nav-icon">☰</span>
+            <span className="nav-label">Más</span>
+          </button>
         </nav>
       </div>
 
@@ -3499,7 +3524,7 @@ function CommunitySection({ plants, updatePlantNote, setSelectedPlantId }) {
         <div className="section-title">Espacio público</div>
         <h2 style={{ margin: 0, fontSize: 24, fontWeight: 400 }}>Comunidad</h2>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 20 }}>
+      <div className="grid-2" style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 20 }}>
         <div>
           <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar planta…" style={{ marginBottom: 16 }} />
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
