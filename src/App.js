@@ -1310,6 +1310,7 @@ function MultiPhotoPicker({ urls = [], files = [], onAdd, onRemoveUrl, onRemoveF
           📷 {urls.length + files.length ? "Agregar más" : "Agregar fotos"}
           <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={e => { const picked = Array.from(e.target.files || []); if (picked.length) onAdd(picked); e.target.value = ""; }} />
         </label>
+        <CameraButton onCapture={f => onAdd([f])} />
         {HAS_POINTER && <span style={{ fontSize: 12, color: "#9a8a6a" }}>o arrastralas / pegalas con {PASTE_KEY}</span>}
       </div>
     </div>
