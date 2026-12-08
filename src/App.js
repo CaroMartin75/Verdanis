@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { createPortal } from "react-dom";
 import { createClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://zhmlpojlrxarqvnllfug.supabase.co";
@@ -120,37 +121,103 @@ async function resizeImage(file, maxSide = 1600, quality = 0.85) {
 }
 
 // Atajo de pegado según el sistema, para mostrar en los textos de ayuda.
-const PASTE_KEY = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "") ? "⌘V" : "Ctrl+V";
+const PASTE_KEY = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || "") ? "⌘V" : "Ctrl+V";
+// Con mouse o trackpad se ofrecen arrastrar y pegar; en pantallas táctiles alcanza con el selector nativo.
+const HAS_POINTER = typeof window !== "undefined" && !!window.matchMedia && window.matchMedia("(pointer: fine)").matches;
 
-// Escucha el pegado de imágenes (Cmd+V / Ctrl+V) mientras `enabled` sea true.
-// Si el portapapeles trae texto y el foco está en un campo de texto, se deja pegar el texto normal.
-function usePasteImages(onImages, enabled = true) {
+const IMAGE_EXT = /\.(jpe?g|png|gif|webp|heic|heif|tiff?|bmp|avif)$/i;
+const isImageFile = (f) => f.type.startsWith("image/") || (!f.type && IMAGE_EXT.test(f.name || ""));
+const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+
+// Recibe imágenes pegadas (Cmd+V / Ctrl+V) o arrastradas a la ventana mientras `enabled` sea true.
+// Devuelve true mientras se está arrastrando un archivo, para mostrar la zona donde soltar.
+function usePhotoIntake(onImages, enabled = true) {
   const cb = useRef(onImages);
   cb.current = onImages;
+  const [dragging, setDragging] = useState(false);
+
   useEffect(() => {
     if (!enabled) return undefined;
-    const handler = (e) => {
+    let timer = null;
+    const stop = () => { clearTimeout(timer); setDragging(false); };
+
+    const onPaste = (e) => {
       const cd = e.clipboardData;
       if (!cd) return;
-      let files = Array.from(cd.files || []).filter(f => f.type.startsWith("image/"));
+      let files = Array.from(cd.files || []).filter(isImageFile);
       if (!files.length) {
         files = Array.from(cd.items || []).filter(it => it.kind === "file" && it.type.startsWith("image/")).map(it => it.getAsFile()).filter(Boolean);
       }
       if (!files.length) return;
       const t = e.target;
       const editable = t && (t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && !["file", "checkbox", "radio", "button"].includes(t.type)) || t.isContentEditable);
-      if (editable && (cd.getData("text/plain") || "").trim()) return;
+      // En un campo de texto gana el texto, salvo que sea solo el nombre o la ruta del archivo copiado.
+      const text = (cd.getData("text/plain") || "").trim();
+      const isFileName = text.split(/\r?\n/).every(line => IMAGE_EXT.test(line) || line.startsWith("file://"));
+      if (editable && text && !isFileName) return;
       e.preventDefault();
       cb.current(files);
     };
-    document.addEventListener("paste", handler);
-    return () => document.removeEventListener("paste", handler);
+
+    // dragover se repite mientras el archivo sigue encima; si deja de llegar, se oculta la zona.
+    const onDragOver = (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setDragging(true);
+      clearTimeout(timer);
+      timer = setTimeout(stop, 800);
+    };
+    const onDragLeave = (e) => { if (!e.relatedTarget) stop(); };
+    const onDrop = (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      stop();
+      const files = Array.from(e.dataTransfer.files || []).filter(isImageFile);
+      if (files.length) cb.current(files);
+      else window.alert("Eso no es una imagen. Arrastrá una foto (JPG, PNG, HEIC…).");
+    };
+
+    document.addEventListener("paste", onPaste);
+    window.addEventListener("dragenter", onDragOver);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      stop();
+      document.removeEventListener("paste", onPaste);
+      window.removeEventListener("dragenter", onDragOver);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
   }, [enabled]);
+
+  return dragging;
+}
+
+// Zona visible para soltar. No captura eventos: soltar en cualquier parte de la ventana funciona.
+function DropOverlay({ visible, label }) {
+  if (!visible) return null;
+  // Se monta en <body> para cubrir toda la ventana aunque la página tenga animaciones con transform.
+  return createPortal(
+    <div data-drop-overlay style={{ position: "fixed", inset: 0, zIndex: 400, pointerEvents: "none", background: "rgba(44,36,22,0.55)", padding: 20, display: "flex", fontFamily: "'Inter', -apple-system, sans-serif" }}>
+      <div style={{ flex: 1, border: "3px dashed #d4f0a8", borderRadius: 18, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, color: "#fff", textAlign: "center", padding: 20 }}>
+        <div style={{ fontSize: 52 }}>📷</div>
+        <div style={{ fontSize: 22, fontWeight: 600 }}>Soltá la imagen acá</div>
+        <div style={{ fontSize: 15, opacity: 0.9 }}>{label}</div>
+      </div>
+    </div>,
+    document.body
+  );
 }
 
 // Sube una foto al bucket y devuelve su URL pública.
 async function uploadPhoto(file, folder) {
   const blob = await resizeImage(file);
+  if (!/^image\/(jpeg|png|gif|webp)$/.test(blob.type)) {
+    throw new Error(`Este navegador no puede leer "${file.name || "la imagen"}" (por ejemplo, un HEIC). Probá con Safari, o exportala como JPG.`);
+  }
   const ext = blob.type === "image/jpeg" ? "jpg" : ((file.name || "").split(".").pop() || "jpg").toLowerCase();
   const path = `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
   const { error } = await supabase.storage.from(PHOTO_BUCKET).upload(path, blob, { contentType: blob.type || file.type || "image/jpeg" });
@@ -449,6 +516,14 @@ export default function JardinApp() {
   const [searchQ, setSearchQ] = useState("");
   const [autoOpenAdd, setAutoOpenAdd] = useState(false);
   const [showNewGarden, setShowNewGarden] = useState(false);
+
+  // Sin esto, soltar una imagen donde no hay campo de foto hace que el navegador la abra y se pierda la pantalla.
+  useEffect(() => {
+    const guard = (e) => { if (isFileDrag(e)) e.preventDefault(); };
+    window.addEventListener("dragover", guard);
+    window.addEventListener("drop", guard);
+    return () => { window.removeEventListener("dragover", guard); window.removeEventListener("drop", guard); };
+  }, []);
 
   const garden = gardens.find(g => g.id === activeGarden);
 
@@ -1105,7 +1180,7 @@ function SinglePhotoPicker({ file, url, onPick, onClear }) {
         <input type="file" accept="image/*" style={{ display: "none" }} onChange={e => { if (e.target.files[0]) onPick(e.target.files[0]); e.target.value = ""; }} />
       </label>
       {shown && <button type="button" className="btn-secondary" style={{ fontSize: 13, color: "#c04020", borderColor: "#e0c8b8" }} onClick={onClear}>Quitar</button>}
-      <span style={{ fontSize: 12, color: "#9a8a6a" }}>o pegá una imagen con {PASTE_KEY}</span>
+      {HAS_POINTER && <span style={{ fontSize: 12, color: "#9a8a6a" }}>o arrastrala / pegala con {PASTE_KEY}</span>}
     </div>
   );
 }
@@ -1307,8 +1382,10 @@ function PlantSheet({ plantId, getPlantContext, onBack, updatePlantNote, addTask
   const [editData, setEditData] = useState({});
   const [aiSoon, setAiSoon] = useState(false);
   const [viewPhoto, setViewPhoto] = useState(null);
-  const pasteRef = useRef(null);
-  usePasteImages(files => pasteRef.current && pasteRef.current(files), true);
+  const addPhotosRef = useRef(null);
+  const photosRef = useRef({ id: null, list: [] });
+  const uploadQueue = useRef(Promise.resolve());
+  const draggingPhoto = usePhotoIntake(files => addPhotosRef.current && addPhotosRef.current(files), true);
   const showAiSoon = () => { setAiSoon(true); setTimeout(() => setAiSoon(false), 5000); };
 
   const ctx = getPlantContext(plantId);
@@ -1434,26 +1511,33 @@ function PlantSheet({ plantId, getPlantContext, onBack, updatePlantNote, addTask
     } finally { setSaving(false); }
   };
 
+  // Lista más reciente de fotos de esta planta, para que dos subidas seguidas no se pisen.
+  photosRef.current = { id: plantId, list: plant.photos || [] };
+
   const savePhotos = async (photos) => {
     const res = await supabase.from("plants").update({ photos }).eq("id", plantId);
     if (res.error) throw new Error("No se pudieron guardar las fotos: " + res.error.message);
+    if (photosRef.current.id === plantId) photosRef.current = { id: plantId, list: photos };
     setPlants(prev => prev.map(p => p.id === plantId ? { ...p, photos } : p));
   };
 
-  const handleAddPhotos = async (fileList) => {
+  const handleAddPhotos = (fileList) => {
     const files = Array.from(fileList);
     if (!files.length) return;
-    setSaving(true);
-    try {
-      const urls = [];
-      for (const f of files) urls.push(await uploadPhoto(f, "plants/" + plantId));
-      await savePhotos([...(plant.photos || []), ...urls]);
-    } catch (e) {
-      window.alert(e.message + "\n\nSi dice que el bucket no existe o que no tiene permisos, hay que correr el SQL pendiente en Supabase.");
-    } finally { setSaving(false); }
+    const current = () => (photosRef.current.id === plantId ? photosRef.current.list : plant.photos || []);
+    uploadQueue.current = uploadQueue.current.then(async () => {
+      setSaving(true);
+      try {
+        const urls = [];
+        for (const f of files) urls.push(await uploadPhoto(f, "plants/" + plantId));
+        await savePhotos([...current(), ...urls]);
+      } catch (e) {
+        window.alert(e.message);
+      } finally { setSaving(false); }
+    });
   };
 
-  pasteRef.current = handleAddPhotos;
+  addPhotosRef.current = handleAddPhotos;
 
   const handleDeletePhoto = async (url) => {
     if (!window.confirm("¿Borrar esta foto?")) return;
@@ -1528,7 +1612,7 @@ function PlantSheet({ plantId, getPlantContext, onBack, updatePlantNote, addTask
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: (plant.photos || []).length ? 12 : 0 }}>
           <div className="section-title" style={{ margin: 0 }}>📷 Fotos ({(plant.photos || []).length})</div>
           <label className="btn-secondary" style={{ display: "inline-block", cursor: "pointer", fontSize: 13, textTransform: "none", letterSpacing: 0, margin: 0 }}>
-            ＋ Agregar fotos <span style={{ fontWeight: 400, color: "#9a8a6a", marginLeft: 4 }}>(o pegalas con {PASTE_KEY})</span>
+            ＋ Agregar fotos{HAS_POINTER && <span style={{ fontWeight: 400, color: "#9a8a6a", marginLeft: 4 }}>(o arrastralas / pegalas con {PASTE_KEY})</span>}
             <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={e => { handleAddPhotos(e.target.files); e.target.value = ""; }} />
           </label>
         </div>
@@ -1543,6 +1627,7 @@ function PlantSheet({ plantId, getPlantContext, onBack, updatePlantNote, addTask
           )}
       </div>
       {viewPhoto && <Lightbox url={viewPhoto} onClose={() => setViewPhoto(null)} onDelete={() => handleDeletePhoto(viewPhoto)} />}
+      <DropOverlay visible={draggingPhoto} label={`Se agrega a las fotos de ${plant.name}`} />
 
       {editMode && (
         <div style={{ marginBottom: 24, display: "flex", flexDirection: "column", gap: 16 }}>
@@ -2724,8 +2809,8 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
     }
   }, [autoOpenAdd, setAutoOpenAdd]);
 
-  // Pegar una imagen: va a la edición si hay una abierta; si no, a la entrada nueva.
-  usePasteImages(files => {
+  // Imagen pegada o arrastrada: va a la edición si hay una abierta; si no, a la entrada nueva.
+  const draggingPhoto = usePhotoIntake(files => {
     if (editingId) setEditForm(f => (f ? { ...f, newPhotoFile: files[0], removePhoto: false } : f));
     else setLogPhoto(files[0]);
   }, showAdd || !!editingId);
@@ -2914,6 +2999,7 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
         {filtered.length === 0 && <div className="card" style={{ textAlign: "center", color: "#8a7a5a", padding: 40 }}>📓 Sin anotaciones todavía. Empezá a registrar lo que observás.</div>}
       </div>
       {viewPhoto && <Lightbox url={viewPhoto} onClose={() => setViewPhoto(null)} />}
+      <DropOverlay visible={draggingPhoto} label={editingId ? "Reemplaza la foto de la anotación que estás editando" : "Se agrega a la anotación nueva (una foto por registro)"} />
     </div>
   );
 }
