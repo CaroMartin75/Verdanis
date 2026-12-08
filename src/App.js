@@ -1214,8 +1214,8 @@ function Lightbox({ url, onClose, onDelete }) {
   );
 }
 
+// En el teléfono "Tomar foto" abre la cámara del equipo (input con capture).
 // En la Mac no hay menú nativo para sacar una foto: se abre la cámara dentro de la app.
-// En pantallas táctiles no se muestra, porque el selector de archivos ya ofrece "Tomar foto".
 function CameraButton({ onCapture }) {
   const [open, setOpen] = useState(false);
   const [ready, setReady] = useState(false);
@@ -1239,7 +1239,15 @@ function CameraButton({ onCapture }) {
     return () => { closed = true; if (stream) stream.getTracks().forEach(t => t.stop()); };
   }, [open]);
 
-  if (!HAS_POINTER || !navigator.mediaDevices?.getUserMedia) return null;
+  if (!HAS_POINTER) {
+    return (
+      <label className="btn-secondary" style={{ display: "inline-block", cursor: "pointer", fontSize: 13, textTransform: "none", letterSpacing: 0, margin: 0 }}>
+        📸 Tomar foto
+        <input type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={e => { const f = e.target.files?.[0]; if (f) onCapture(f); e.target.value = ""; }} />
+      </label>
+    );
+  }
+  if (!navigator.mediaDevices?.getUserMedia) return null;
 
   const capture = () => {
     const video = videoRef.current;
