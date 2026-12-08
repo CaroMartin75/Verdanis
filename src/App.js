@@ -1163,6 +1163,64 @@ function Lightbox({ url, onClose, onDelete }) {
   );
 }
 
+// En la Mac no hay menú nativo para sacar una foto: se abre la cámara dentro de la app.
+// En pantallas táctiles no se muestra, porque el selector de archivos ya ofrece "Tomar foto".
+function CameraButton({ onCapture }) {
+  const [open, setOpen] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  const videoRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    let stream = null;
+    let closed = false;
+    setReady(false);
+    setError("");
+    navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 } } })
+      .then(st => {
+        // Si se cerró mientras se pedía permiso, hay que apagar la cámara igual.
+        if (closed) { st.getTracks().forEach(t => t.stop()); return; }
+        stream = st;
+        videoRef.current.srcObject = st;
+      })
+      .catch(e => setError(e.name === "NotAllowedError" ? "No hay permiso para usar la cámara. Habilitalo en los ajustes del navegador para este sitio." : "No se pudo abrir la cámara."));
+    return () => { closed = true; if (stream) stream.getTracks().forEach(t => t.stop()); };
+  }, [open]);
+
+  if (!HAS_POINTER || !navigator.mediaDevices?.getUserMedia) return null;
+
+  const capture = () => {
+    const video = videoRef.current;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    canvas.toBlob(blob => {
+      if (blob) onCapture(new File([blob], "camara.jpg", { type: "image/jpeg" }));
+      setOpen(false);
+    }, "image/jpeg", 0.92);
+  };
+
+  return (
+    <>
+      <button type="button" className="btn-secondary" style={{ fontSize: 13 }} onClick={() => setOpen(true)}>📸 Tomar foto</button>
+      {open && createPortal(
+        <div style={{ position: "fixed", inset: 0, zIndex: 350, background: "rgba(20,16,8,0.88)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 16, gap: 14, fontFamily: "'Inter', -apple-system, sans-serif", color: "#fff" }}>
+          {error
+            ? <div style={{ maxWidth: 360, textAlign: "center" }}>{error}</div>
+            : <video ref={videoRef} autoPlay playsInline muted onLoadedMetadata={() => setReady(true)} style={{ maxWidth: "100%", maxHeight: "75vh", borderRadius: 10 }} />}
+          <div style={{ display: "flex", gap: 10 }}>
+            {!error && <button type="button" className="btn-primary" disabled={!ready} onClick={capture}>{ready ? "📸 Capturar" : "Abriendo cámara…"}</button>}
+            <button type="button" className="btn-secondary" style={{ background: "#fff" }} onClick={() => setOpen(false)}>Cancelar</button>
+          </div>
+        </div>,
+        document.body
+      )}
+    </>
+  );
+}
+
 function SinglePhotoPicker({ file, url, onPick, onClear }) {
   const [preview, setPreview] = useState("");
   useEffect(() => {
@@ -1179,6 +1237,7 @@ function SinglePhotoPicker({ file, url, onPick, onClear }) {
         {shown ? "🔄 Cambiar foto" : "📷 Agregar foto"}
         <input type="file" accept="image/*" style={{ display: "none" }} onChange={e => { if (e.target.files[0]) onPick(e.target.files[0]); e.target.value = ""; }} />
       </label>
+      <CameraButton onCapture={onPick} />
       {shown && <button type="button" className="btn-secondary" style={{ fontSize: 13, color: "#c04020", borderColor: "#e0c8b8" }} onClick={onClear}>Quitar</button>}
       {HAS_POINTER && <span style={{ fontSize: 12, color: "#9a8a6a" }}>o arrastrala / pegala con {PASTE_KEY}</span>}
     </div>
@@ -1611,10 +1670,13 @@ function PlantSheet({ plantId, getPlantContext, onBack, updatePlantNote, addTask
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: (plant.photos || []).length ? 12 : 0 }}>
           <div className="section-title" style={{ margin: 0 }}>📷 Fotos ({(plant.photos || []).length})</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <CameraButton onCapture={f => handleAddPhotos([f])} />
           <label className="btn-secondary" style={{ display: "inline-block", cursor: "pointer", fontSize: 13, textTransform: "none", letterSpacing: 0, margin: 0 }}>
             ＋ Agregar fotos{HAS_POINTER && <span style={{ fontWeight: 400, color: "#9a8a6a", marginLeft: 4 }}>(o arrastralas / pegalas con {PASTE_KEY})</span>}
             <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={e => { handleAddPhotos(e.target.files); e.target.value = ""; }} />
           </label>
+          </div>
         </div>
         {(plant.photos || []).length === 0
           ? <div style={{ fontSize: 13, color: "#8a7a5a", marginTop: 8 }}>Todavía no hay fotos de esta planta. Sumá la primera: va a ser su miniatura en la lista.</div>
