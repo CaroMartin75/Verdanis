@@ -204,7 +204,7 @@ function DropOverlay({ visible, label }) {
     <div data-drop-overlay style={{ position: "fixed", inset: 0, zIndex: 400, pointerEvents: "none", background: "rgba(44,36,22,0.55)", padding: 20, display: "flex", fontFamily: "'Inter', -apple-system, sans-serif" }}>
       <div style={{ flex: 1, border: "3px dashed #d4f0a8", borderRadius: 18, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, color: "#fff", textAlign: "center", padding: 20 }}>
         <div style={{ fontSize: 52 }}>📷</div>
-        <div style={{ fontSize: 22, fontWeight: 600 }}>Soltá la imagen acá</div>
+        <div style={{ fontSize: 22, fontWeight: 600 }}>Soltá las imágenes acá</div>
         <div style={{ fontSize: 15, opacity: 0.9 }}>{label}</div>
       </div>
     </div>,
@@ -230,6 +230,30 @@ async function removePhotoFile(url) {
   const i = (url || "").indexOf(marker);
   if (i < 0) return;
   await supabase.storage.from(PHOTO_BUCKET).remove([decodeURIComponent(url.slice(i + marker.length))]);
+}
+
+// Borra el archivo solo si ninguna ficha ni anotación lo sigue usando (una foto puede estar en varias).
+// Ante cualquier duda (error de consulta) el archivo se conserva.
+async function deletePhotoIfUnused(url) {
+  const checks = await Promise.all([
+    supabase.from("plants").select("id").contains("photos", [url]).limit(1),
+    supabase.from("bitacora").select("id").contains("photo_urls", [url]).limit(1),
+    supabase.from("bitacora").select("id").eq("photo_url", url).limit(1),
+  ]);
+  if (checks.some(r => r.error || r.data.length)) return;
+  await removePhotoFile(url);
+}
+
+// Sube varias fotos; si una falla, se descartan las que ya habían subido.
+async function uploadPhotos(files, folder) {
+  const urls = [];
+  try {
+    for (const f of files) urls.push(await uploadPhoto(f, folder));
+  } catch (e) {
+    for (const u of urls) await removePhotoFile(u);
+    throw e;
+  }
+  return urls;
 }
 
 // ── @menciones ───────────────────────────────────────────────
@@ -492,7 +516,9 @@ function dbToPest(p) {
 }
 function dbToBitacora(b) {
   const plantIds = b.plant_ids && b.plant_ids.length ? b.plant_ids : (b.plant_id ? [b.plant_id] : []);
-  return { id: b.id, date: b.date, category: b.category, text: b.text, gardenId: b.garden_id || "", plantIds, bedIds: b.bed_ids || [], taskTypes: b.task_types || [], photoUrl: b.photo_url || "" };
+  // photo_url es la columna anterior (una sola foto); photo_urls la reemplaza.
+  const photoUrls = b.photo_urls && b.photo_urls.length ? b.photo_urls : (b.photo_url ? [b.photo_url] : []);
+  return { id: b.id, date: b.date, category: b.category, text: b.text, gardenId: b.garden_id || "", plantIds, bedIds: b.bed_ids || [], taskTypes: b.task_types || [], photoUrls };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -617,13 +643,30 @@ export default function JardinApp() {
   // - crea los canteros nuevos en el jardín elegido
   // - crea una tarea por cada combinación planta × tipo de tarea
   // Devuelve true si todo se guardó.
-  const addBitacoraLogEntry = async ({ text: rawText, date, photoFile, mentions = [], createTasks = true }) => {
+  // Suma fotos a la galería de cada planta. Recibe { plantId: [urls] } y parte de lo que hay en la base.
+  const addPhotosToGalleries = async (byPlant) => {
+    const ids = Object.keys(byPlant).filter(id => byPlant[id].length);
+    if (!ids.length) return;
+    try {
+      const current = await supabase.from("plants").select("id,photos").in("id", ids);
+      dbError(current, "No se pudieron leer las galerías");
+      for (const row of current.data) {
+        const photos = [...new Set([...(row.photos || []), ...byPlant[row.id]])];
+        dbError(await supabase.from("plants").update({ photos }).eq("id", row.id), "No se pudo actualizar la galería");
+        setPlants(prev => prev.map(pl => pl.id === row.id ? { ...pl, photos } : pl));
+      }
+    } catch (e) {
+      window.alert("La anotación se guardó, pero las fotos no se sumaron a la galería de las plantas.\n\n" + e.message);
+    }
+  };
+
+  const addBitacoraLogEntry = async ({ text: rawText, date, photoFiles = [], mentions = [], createTasks = true }) => {
     setSaving(true);
     try {
       const stamp = Date.now();
       const gardenId = activeGarden;
       const gardenObj = gardens.find(g => g.id === gardenId);
-      const photoUrl = photoFile ? await uploadPhoto(photoFile, "bitacora") : "";
+      const photoUrls = await uploadPhotos(photoFiles, "bitacora");
 
       // Menciones que siguen en el texto. Las "nuevas" (np / nb) se resuelven acá: si ya existe una
       // planta (p. ej. en la enciclopedia) o un cantero con ese nombre se reutiliza; si no, se crea.
@@ -669,7 +712,7 @@ export default function JardinApp() {
         id: "bt" + stamp, date, category: "observación general", text,
         garden_id: gardenId || null, plant_id: null,
         plant_ids: plantIds, bed_ids: bedIds, task_types: [...new Set(inferred.map(t => t.type))],
-        ...(photoUrl ? { photo_url: photoUrl } : {})
+        ...(photoUrls.length ? { photo_urls: photoUrls } : {})
       };
       dbError(await supabase.from("bitacora").insert(entry), "No se pudo guardar la entrada");
       setBitacora(prev => [...prev, dbToBitacora(entry)]);
@@ -691,7 +734,10 @@ export default function JardinApp() {
         setGardens(prev => prev.map(g => g.id === gardenId ? { ...g, beds } : g));
       }
 
-      // 4) Tareas inferidas del texto: alimentan el calendario perpetuo.
+      // 4) Las fotos de la anotación pasan a la galería de cada planta mencionada.
+      if (photoUrls.length) await addPhotosToGalleries(Object.fromEntries(plantIds.map(id => [id, photoUrls])));
+
+      // 5) Tareas inferidas del texto: alimentan el calendario perpetuo.
       if (inferred.length) {
         const newTasks = inferred.map((t, i) => ({ id: "t" + stamp + "_" + (i + 1), plant_id: t.plantId, garden_id: gardenId || "", bed_id: t.bedId || "", type: t.type, date, note: t.note, learned_pattern: true }));
         dbError(await supabase.from("tasks").insert(newTasks), "No se pudieron crear las tareas");
@@ -705,19 +751,24 @@ export default function JardinApp() {
   };
 
   // Editar una entrada existente: texto, fecha, categoría y plantas involucradas.
-  const updateBitacoraEntry = async (id, { text, date, category, plantIds, bedIds = [], mentions = [], photoUrl, newPhotoFile, removePhoto }) => {
+  const updateBitacoraEntry = async (id, { text, date, category, plantIds, bedIds = [], mentions = [], photoUrls = [], newPhotoFiles = [] }) => {
     setSaving(true);
     try {
+      const previous = bitacora.find(b => b.id === id) || { plantIds: [], photoUrls: [] };
       const { stored, used } = encodeMentions(text, mentions);
       const allPlantIds = [...new Set([...plantIds, ...used.filter(m => m.type === "p").map(m => m.id)])];
       const allBedIds = [...new Set([...bedIds, ...used.filter(m => m.type === "b").map(m => m.id)])];
-      let nextPhoto = photoUrl;
-      const photoChanged = !!newPhotoFile || removePhoto;
-      if (newPhotoFile) nextPhoto = await uploadPhoto(newPhotoFile, "bitacora");
-      else if (removePhoto) nextPhoto = "";
-      dbError(await supabase.from("bitacora").update({ text: stored, date, category, plant_ids: allPlantIds, bed_ids: allBedIds, plant_id: null, ...(photoChanged ? { photo_url: nextPhoto } : {}) }).eq("id", id), "No se pudo editar la entrada");
-      if (photoChanged && photoUrl) removePhotoFile(photoUrl);
-      setBitacora(prev => prev.map(b => b.id === id ? { ...b, text: stored, date, category, plantIds: allPlantIds, bedIds: allBedIds, photoUrl: nextPhoto } : b));
+      const added = await uploadPhotos(newPhotoFiles, "bitacora");
+      const nextPhotos = [...photoUrls, ...added];
+      const removed = previous.photoUrls.filter(u => !nextPhotos.includes(u));
+      const photosChanged = added.length > 0 || removed.length > 0;
+      dbError(await supabase.from("bitacora").update({ text: stored, date, category, plant_ids: allPlantIds, bed_ids: allBedIds, plant_id: null, ...(photosChanged ? { photo_urls: nextPhotos, photo_url: null } : {}) }).eq("id", id), "No se pudo editar la entrada");
+      setBitacora(prev => prev.map(b => b.id === id ? { ...b, text: stored, date, category, plantIds: allPlantIds, bedIds: allBedIds, photoUrls: nextPhotos } : b));
+
+      // Solo lo nuevo: fotos nuevas a todas las plantas, y todas las fotos a las plantas recién vinculadas.
+      // Así no vuelve a aparecer una foto que se haya quitado a mano de una galería.
+      await addPhotosToGalleries(Object.fromEntries(allPlantIds.map(pid => [pid, previous.plantIds.includes(pid) ? added : nextPhotos])));
+      for (const u of removed) await deletePhotoIfUnused(u);
       return true;
     } catch (e) {
       window.alert("No se pudo guardar la edición.\n\n" + e.message + "\n\nSi dice que falta una columna o que el bucket no existe, hay que correr el SQL pendiente en Supabase.");
@@ -1221,25 +1272,46 @@ function CameraButton({ onCapture }) {
   );
 }
 
-function SinglePhotoPicker({ file, url, onPick, onClear }) {
-  const [preview, setPreview] = useState("");
+function FileThumb({ file }) {
+  const [src, setSrc] = useState("");
   useEffect(() => {
-    if (!file) { setPreview(""); return undefined; }
     const u = URL.createObjectURL(file);
-    setPreview(u);
+    setSrc(u);
     return () => URL.revokeObjectURL(u);
   }, [file]);
-  const shown = preview || url;
+  return src ? <img src={src} alt="" style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 10, border: "1px solid #e8e0cc", display: "block" }} /> : null;
+}
+
+// Varias fotos: las ya guardadas (urls) más las nuevas todavía sin subir (files).
+function MultiPhotoPicker({ urls = [], files = [], onAdd, onRemoveUrl, onRemoveFile }) {
+  const remove = (onClick) => (
+    <button type="button" onClick={onClick} title="Quitar foto" style={{ position: "absolute", top: -6, right: -6, width: 22, height: 22, borderRadius: "50%", border: "1px solid #e0c8b8", background: "#fff", color: "#c04020", cursor: "pointer", fontSize: 13, lineHeight: 1, padding: 0 }}>×</button>
+  );
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-      {shown && <img src={shown} alt="" style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 10, border: "1px solid #e8e0cc" }} />}
-      <label className="btn-secondary" style={{ display: "inline-block", cursor: "pointer", fontSize: 13, textTransform: "none", letterSpacing: 0, margin: 0 }}>
-        {shown ? "🔄 Cambiar foto" : "📷 Agregar foto"}
-        <input type="file" accept="image/*" style={{ display: "none" }} onChange={e => { if (e.target.files[0]) onPick(e.target.files[0]); e.target.value = ""; }} />
-      </label>
-      <CameraButton onCapture={onPick} />
-      {shown && <button type="button" className="btn-secondary" style={{ fontSize: 13, color: "#c04020", borderColor: "#e0c8b8" }} onClick={onClear}>Quitar</button>}
-      {HAS_POINTER && <span style={{ fontSize: 12, color: "#9a8a6a" }}>o arrastrala / pegala con {PASTE_KEY}</span>}
+    <div>
+      {(urls.length > 0 || files.length > 0) && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
+          {urls.map(u => (
+            <div key={u} data-photo-saved style={{ position: "relative" }}>
+              <img src={u} alt="" style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 10, border: "1px solid #e8e0cc", display: "block" }} />
+              {remove(() => onRemoveUrl(u))}
+            </div>
+          ))}
+          {files.map((f, i) => (
+            <div key={i + f.name + f.size} data-photo-new style={{ position: "relative" }}>
+              <FileThumb file={f} />
+              {remove(() => onRemoveFile(i))}
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <label className="btn-secondary" style={{ display: "inline-block", cursor: "pointer", fontSize: 13, textTransform: "none", letterSpacing: 0, margin: 0 }}>
+          📷 {urls.length + files.length ? "Agregar más" : "Agregar fotos"}
+          <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={e => { const picked = Array.from(e.target.files || []); if (picked.length) onAdd(picked); e.target.value = ""; }} />
+        </label>
+        {HAS_POINTER && <span style={{ fontSize: 12, color: "#9a8a6a" }}>o arrastralas / pegalas con {PASTE_KEY}</span>}
+      </div>
     </div>
   );
 }
@@ -1599,11 +1671,11 @@ function PlantSheet({ plantId, getPlantContext, onBack, updatePlantNote, addTask
   addPhotosRef.current = handleAddPhotos;
 
   const handleDeletePhoto = async (url) => {
-    if (!window.confirm("¿Borrar esta foto?")) return;
+    if (!window.confirm("¿Quitar esta foto de la galería?\n\nSi está en una anotación de Bitácora o en otra planta, ahí se mantiene.")) return;
     setSaving(true);
     try {
       await savePhotos((plant.photos || []).filter(u => u !== url));
-      await removePhotoFile(url);
+      await deletePhotoIfUnused(url);
       setViewPhoto(null);
     } catch (e) {
       window.alert(e.message);
@@ -2857,7 +2929,7 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
   const [text, setText] = useState("");
   const [date, setDate] = useState(todayStr());
   const [mentions, setMentions] = useState([]);
-  const [logPhoto, setLogPhoto] = useState(null);
+  const [logPhotos, setLogPhotos] = useState([]);
   const [createTasks, setCreateTasks] = useState(true);
   const [filterCat, setFilterCat] = useState("todas");
   const [editingId, setEditingId] = useState(null);
@@ -2873,26 +2945,26 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
 
   // Imagen pegada o arrastrada: va a la edición si hay una abierta; si no, a la entrada nueva.
   const draggingPhoto = usePhotoIntake(files => {
-    if (editingId) setEditForm(f => (f ? { ...f, newPhotoFile: files[0], removePhoto: false } : f));
-    else setLogPhoto(files[0]);
+    if (editingId) setEditForm(f => (f ? { ...f, newPhotoFiles: [...f.newPhotoFiles, ...files] } : f));
+    else setLogPhotos(prev => [...prev, ...files]);
   }, showAdd || !!editingId);
 
   const garden = gardens.find(g => g.id === activeGarden);
   const candidates = buildMentionCandidates(plantsOfGarden(plants, gardens, garden), garden);
   const activeMentions = (txt, list) => list.filter(m => txt.includes("@" + m.label));
 
-  const resetForm = () => { setText(""); setDate(todayStr()); setMentions([]); setLogPhoto(null); setCreateTasks(true); };
+  const resetForm = () => { setText(""); setDate(todayStr()); setMentions([]); setLogPhotos([]); setCreateTasks(true); };
 
   const handleAdd = async () => {
     if (!text.trim()) return;
-    const ok = await addBitacoraLogEntry({ text, date, photoFile: logPhoto, mentions, createTasks });
+    const ok = await addBitacoraLogEntry({ text, date, photoFiles: logPhotos, mentions, createTasks });
     if (ok) { resetForm(); setShowAdd(false); }
   };
 
   const startEdit = (b) => {
     const { text: plain, mentions: ms } = decodeMentions(b.text);
     setEditingId(b.id);
-    setEditForm({ text: plain, mentions: ms, date: b.date, category: b.category, plantIds: b.plantIds, bedIds: b.bedIds || [], photoUrl: b.photoUrl, newPhotoFile: null, removePhoto: false });
+    setEditForm({ text: plain, mentions: ms, date: b.date, category: b.category, plantIds: b.plantIds, bedIds: b.bedIds || [], photoUrls: b.photoUrls, newPhotoFiles: [] });
   };
   const toggleEditPlant = (id) => setEditForm(f => ({ ...f, plantIds: f.plantIds.includes(id) ? f.plantIds.filter(x => x !== id) : [...f.plantIds, id] }));
   const saveEdit = async () => {
@@ -2959,8 +3031,11 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
           <div className="grid-3" style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: 12, marginBottom: 14, alignItems: "start" }}>
             <div><label>Fecha</label><input type="date" value={date} onChange={e => setDate(e.target.value)} /></div>
             <div>
-              <label>📷 Foto (opcional)</label>
-              <SinglePhotoPicker file={logPhoto} url="" onPick={setLogPhoto} onClear={() => setLogPhoto(null)} />
+              <label>📷 Fotos (opcional)</label>
+              <MultiPhotoPicker files={logPhotos} onAdd={f => setLogPhotos(prev => [...prev, ...f])} onRemoveFile={i => setLogPhotos(prev => prev.filter((_, j) => j !== i))} />
+              {logPhotos.length > 0 && linked.some(m => m.type === "p" || m.type === "np") && (
+                <div style={{ fontSize: 12, color: "#4a7a2a", marginTop: 8 }}>🖼️ {logPhotos.length === 1 ? "La foto también se suma" : "Las fotos también se suman"} a la galería de: {linked.filter(m => m.type === "p" || m.type === "np").map(m => m.label).join(", ")}.</div>
+              )}
             </div>
           </div>
 
@@ -3017,12 +3092,13 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
                   />
                 </div>
                 <div style={{ marginBottom: 12 }}>
-                  <label>📷 Foto</label>
-                  <SinglePhotoPicker
-                    file={editForm.newPhotoFile}
-                    url={editForm.removePhoto ? "" : editForm.photoUrl}
-                    onPick={f => setEditForm(x => ({ ...x, newPhotoFile: f, removePhoto: false }))}
-                    onClear={() => setEditForm(x => ({ ...x, newPhotoFile: null, removePhoto: true }))}
+                  <label>📷 Fotos</label>
+                  <MultiPhotoPicker
+                    urls={editForm.photoUrls}
+                    files={editForm.newPhotoFiles}
+                    onAdd={f => setEditForm(x => ({ ...x, newPhotoFiles: [...x.newPhotoFiles, ...f] }))}
+                    onRemoveUrl={u => setEditForm(x => ({ ...x, photoUrls: x.photoUrls.filter(v => v !== u) }))}
+                    onRemoveFile={i => setEditForm(x => ({ ...x, newPhotoFiles: x.newPhotoFiles.filter((_, j) => j !== i) }))}
                   />
                 </div>
                 <div style={{ display: "flex", gap: 10 }}>
@@ -3046,7 +3122,11 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
                     {linkedPlants.map(pl => <span key={pl.id} className="plant-link" onClick={() => setSelectedPlantId(pl.id)} style={{ fontSize: 12 }}>{pl.emoji} {pl.name}</span>)}
                   </div>
                   <p style={{ margin: "6px 0 0", fontSize: 14, color: "#4a3a2a", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{renderRichText(b.text, { plants, onPlant: setSelectedPlantId })}</p>
-                  {b.photoUrl && <img src={b.photoUrl} alt="" loading="lazy" onClick={() => setViewPhoto(b.photoUrl)} style={{ marginTop: 10, maxWidth: "100%", maxHeight: 260, borderRadius: 10, cursor: "pointer", border: "1px solid #e8e0cc", objectFit: "cover" }} />}
+                  {b.photoUrls.length > 0 && (
+                    <div data-entry-photos style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                      {b.photoUrls.map(u => <img key={u} src={u} alt="" loading="lazy" onClick={() => setViewPhoto(u)} style={{ width: 96, height: 96, objectFit: "cover", borderRadius: 10, cursor: "pointer", border: "1px solid #e8e0cc" }} />)}
+                    </div>
+                  )}
                   {(b.taskTypes || []).length > 0 && (
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 8 }}>
                       {b.taskTypes.map(t => <span key={t} className="tag">{BITACORA_TASK_TYPE_ICON[t] || "📝"} {t}</span>)}
@@ -3061,7 +3141,7 @@ function BitacoraSection({ bitacora, addBitacoraLogEntry, updateBitacoraEntry, g
         {filtered.length === 0 && <div className="card" style={{ textAlign: "center", color: "#8a7a5a", padding: 40 }}>📓 Sin anotaciones todavía. Empezá a registrar lo que observás.</div>}
       </div>
       {viewPhoto && <Lightbox url={viewPhoto} onClose={() => setViewPhoto(null)} />}
-      <DropOverlay visible={draggingPhoto} label={editingId ? "Reemplaza la foto de la anotación que estás editando" : "Se agrega a la anotación nueva (una foto por registro)"} />
+      <DropOverlay visible={draggingPhoto} label={editingId ? "Se suman a la anotación que estás editando" : "Se suman a la anotación nueva"} />
     </div>
   );
 }
